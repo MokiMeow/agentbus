@@ -270,14 +270,90 @@ func (w *walker) file(f *syntax.File, depth int, probe bool) bool {
 		if !ok {
 			return true
 		}
+		if d, ok := st.Cmd.(*syntax.DeclClause); ok {
+			// export, declare, local, readonly: no program runs, but the
+			// shell may expand a value it sets once more.
+			for _, o := range d.Args {
+				if !w.reread(o, depth) {
+					return false
+				}
+			}
+			return !w.stopped
+		}
 		call, ok := st.Cmd.(*syntax.CallExpr)
 		if !ok {
 			return true
+		}
+		if len(call.Args) == 0 {
+			// A line of only assignments runs no command, so w.call has
+			// nothing to decide, but the shell may expand a value it sets
+			// once more (PS4, BASH_ENV).
+			for _, a := range call.Assigns {
+				if !w.reread(a, depth) {
+					return false
+				}
+			}
 		}
 		w.call(st, w.readWords(call.Args), readAssigns(call.Assigns), depth, probe, nil)
 		return !w.stopped
 	})
 	return !w.stopped
+}
+
+// rereadEnd closes the here-document reread builds. A value that holds it is
+// not read as a here-document.
+const rereadEnd = "AGENTBUS_REREAD_END"
+
+// reread decides the commands in a value a line sets with no command of its
+// own to carry it: x='$(git push)' holds a text that no command substitution
+// runs, until the shell expands the value again, as it does for PS4 when it
+// traces a command, BASH_ENV when a shell starts, or a subscript it evaluates.
+// The value is read as the body of a here-document, which expands $(...) and
+// backquotes and leaves quotes alone, and each command in it is a probe. A
+// probe only refuses or holds a command a forbid or ask entry could be, so a
+// value that is plain data costs nothing.
+func (w *walker) reread(n syntax.Node, depth int) bool {
+	a, ok := n.(*syntax.Assign)
+	if !ok {
+		return true
+	}
+	var values []*syntax.Word
+	if a.Value != nil {
+		values = append(values, a.Value)
+	}
+	if a.Array != nil {
+		for _, e := range a.Array.Elems {
+			if e.Value != nil {
+				values = append(values, e.Value)
+			}
+		}
+	}
+	for _, v := range values {
+		s := strings.ReplaceAll(readWord(v).text, nonLiteral, "_")
+		if !strings.Contains(s, "$(") && !strings.Contains(s, "`") {
+			continue
+		}
+		if !w.spend(parseWork + len(s)) {
+			return false
+		}
+		f, err := parse("cat <<" + rereadEnd + "\n" + s + "\n" + rereadEnd + "\n")
+		if err != nil || strings.Contains(s, rereadEnd) {
+			if w.unparsed != nil {
+				w.unparsed()
+			}
+			if !w.emit(unknownCommand, false, true) {
+				return false
+			}
+			continue
+		}
+		if depth >= maxNesting {
+			return w.emit(unknownCommand, false, true)
+		}
+		if !w.file(f, depth+1, true) {
+			return false
+		}
+	}
+	return true
 }
 
 // readAssigns reads the VAR=value words before a command, as NAME=value.

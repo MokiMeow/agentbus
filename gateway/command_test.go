@@ -332,3 +332,46 @@ func TestForbiddenSeesAWordWithARunTimePart(t *testing.T) {
 		}
 	}
 }
+
+// A value set on a line with no command of its own may be expanded again by
+// the shell: PS4 when it traces a command, BASH_ENV when a shell starts. A
+// $(...) in single quotes is text until then, so the line has no command to
+// read; before, it was allowed under a forbid of git push.
+func TestForbiddenSeesACommandInAnAssignedValue(t *testing.T) {
+	r := Rules{Allow: []string{"*"}, Forbid: []string{"git push", "rm"}, Unlisted: Ask}
+	for _, c := range []struct{ line, rule string }{
+		{"PS4='$(git push)'; set -x; true", "git push"},
+		{"PS4='$(git push)'", "git push"},
+		{"PS4='`git push`'", "git push"},
+		{"PS4='+ $(git -C repo push) '", "git push"},
+		{"export BASH_ENV='$(git push)'; bash -c true", "git push"},
+		{"export PS4='$(rm -rf x)'", "rm"},
+		{"declare x='$(git push)'", "git push"},
+		{"local x='$(git push)'", "git push"},
+		{"readonly x='$(git push)'", "git push"},
+		{"x='a[$(git push)]'; (( x ))", "git push"},
+		{"x=('ok' '$(git push)')", "git push"},
+		{"cd repo && PS4='$(git push)'", "git push"},
+		{"PS4='$(echo \"$(git push)\")'", "git push"},
+	} {
+		if d, rule := DecideCommand(r, c.line); d != Refuse || rule != c.rule {
+			t.Errorf("%s: %v %q, want refused by %s", c.line, d, rule, c.rule)
+		}
+	}
+	// Values that hold no command substitution, or a command no entry names,
+	// stay allowed, and a $ that bash does not expand is not read as one.
+	for _, line := range []string{
+		"x=1",
+		"msg='cost is $5'",
+		"msg='say $(date) twice'",
+		"export PS4='+ '",
+		"export PATH=\"$PATH:/opt/bin\"",
+		"x=\"$(date)\"",
+		"declare -a xs=(a b)",
+		`msg='\$(git push)'`,
+	} {
+		if d, rule := DecideCommand(r, line); d != Allow {
+			t.Errorf("%s: %v %q, want allowed", line, d, rule)
+		}
+	}
+}
