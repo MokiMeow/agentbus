@@ -261,7 +261,7 @@ func (w *walker) line(line string, depth int, probe bool) bool {
 	return w.file(f, depth, probe)
 }
 
-func (w *walker) file(f *syntax.File, depth int, probe bool) bool {
+func (w *walker) file(f syntax.Node, depth int, probe bool) bool {
 	syntax.Walk(f, func(n syntax.Node) bool {
 		if w.stopped {
 			return false
@@ -311,7 +311,11 @@ const rereadEnd = "AGENTBUS_REREAD_END"
 // The value is read as the body of a here-document, which expands $(...) and
 // backquotes and leaves quotes alone, and each command in it is a probe. A
 // probe only refuses or holds a command a forbid or ask entry could be, so a
-// value that is plain data costs nothing.
+// value that is plain data costs nothing. Only the commands in the body are
+// walked, not the cat that carries it, and they do not count as commands the
+// line runs: a line of only assignments is still decided as itself. A value
+// that holds $( or a backquote and cannot be read is an unknown command, held
+// by the Unlisted default.
 func (w *walker) reread(n syntax.Node, depth int) bool {
 	a, ok := n.(*syntax.Assign)
 	if !ok {
@@ -329,7 +333,7 @@ func (w *walker) reread(n syntax.Node, depth int) bool {
 		}
 	}
 	for _, v := range values {
-		s := strings.ReplaceAll(readWord(v).text, nonLiteral, "_")
+		s := assignText(v)
 		if !strings.Contains(s, "$(") && !strings.Contains(s, "`") {
 			continue
 		}
@@ -337,23 +341,63 @@ func (w *walker) reread(n syntax.Node, depth int) bool {
 			return false
 		}
 		f, err := parse("cat <<" + rereadEnd + "\n" + s + "\n" + rereadEnd + "\n")
-		if err != nil || strings.Contains(s, rereadEnd) {
+		if err != nil || strings.Contains(s, rereadEnd) || len(f.Stmts) != 1 || len(f.Stmts[0].Redirs) != 1 || f.Stmts[0].Redirs[0].Hdoc == nil {
 			if w.unparsed != nil {
 				w.unparsed()
 			}
-			if !w.emit(unknownCommand, false, true) {
+			if !w.emit(unknownCommand, false, false) {
 				return false
 			}
 			continue
 		}
 		if depth >= maxNesting {
-			return w.emit(unknownCommand, false, true)
+			return w.emit(unknownCommand, false, false)
 		}
-		if !w.file(f, depth+1, true) {
+		count := w.count
+		ok := w.file(f.Stmts[0].Redirs[0].Hdoc, depth+1, true)
+		w.count = count
+		if !ok {
 			return false
 		}
 	}
 	return true
+}
+
+// unknownValue stands for a part of an assigned value known only at run time.
+// In the here-document reread builds it is a parameter, which a command reads
+// as words it does not know, as PS4='$(git $C)' does.
+const unknownValue = "${AGENTBUS_UNKNOWN}"
+
+// assignText is the text a value is stored as, for reread. An assignment is
+// not split into words or matched against files, so a [ or * stays what it is
+// (readWord would read a[$(git push)] as a glob and drop the substitution),
+// and a part known only at run time is unknownValue, not a name no command
+// has.
+func assignText(v *syntax.Word) string {
+	var b strings.Builder
+	for _, p := range v.Parts {
+		switch x := p.(type) {
+		case *syntax.Lit:
+			b.WriteString(unescape(x.Value, ""))
+		case *syntax.SglQuoted:
+			if x.Dollar {
+				b.WriteString(ansiC(x.Value))
+			} else {
+				b.WriteString(x.Value)
+			}
+		case *syntax.DblQuoted:
+			for _, q := range x.Parts {
+				if y, ok := q.(*syntax.Lit); ok {
+					b.WriteString(unescape(y.Value, "$`\"\\\n"))
+				} else {
+					b.WriteString(unknownValue)
+				}
+			}
+		default:
+			b.WriteString(unknownValue)
+		}
+	}
+	return b.String()
 }
 
 // readAssigns reads the VAR=value words before a command, as NAME=value.
