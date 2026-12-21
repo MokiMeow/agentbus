@@ -284,14 +284,13 @@ func (w *walker) file(f syntax.Node, depth int, probe bool) bool {
 		if !ok {
 			return true
 		}
-		if len(call.Args) == 0 {
-			// A line of only assignments runs no command, so w.call has
-			// nothing to decide, but the shell may expand a value it sets
-			// once more (PS4, BASH_ENV).
-			for _, a := range call.Assigns {
-				if !w.reread(a, depth) {
-					return false
-				}
+		// A line of only assignments runs no command, and a prefix
+		// assignment is not the command either, but the shell may expand a
+		// value it sets once more (PS4, BASH_ENV). bash 5.2.21, 2026-12-21:
+		// set -x; PS4=a['$(git push)'] true ran git push while tracing true.
+		for _, a := range call.Assigns {
+			if !w.reread(a, depth) {
+				return false
 			}
 		}
 		w.call(st, w.readWords(call.Args), readAssigns(call.Assigns), depth, probe, nil)
@@ -304,18 +303,19 @@ func (w *walker) file(f syntax.Node, depth int, probe bool) bool {
 // not read as a here-document.
 const rereadEnd = "AGENTBUS_REREAD_END"
 
-// reread decides the commands in a value a line sets with no command of its
-// own to carry it: x='$(git push)' holds a text that no command substitution
-// runs, until the shell expands the value again, as it does for PS4 when it
-// traces a command, BASH_ENV when a shell starts, or a subscript it evaluates.
-// The value is read as the body of a here-document, which expands $(...) and
-// backquotes and leaves quotes alone, and each command in it is a probe. A
-// probe only refuses or holds a command a forbid or ask entry could be, so a
-// value that is plain data costs nothing. Only the commands in the body are
-// walked, not the cat that carries it, and they do not count as commands the
-// line runs: a line of only assignments is still decided as itself. A value
-// that holds $( or a backquote and cannot be read is an unknown command, held
-// by the Unlisted default.
+// reread decides the commands in a value a line sets: x='$(git push)' holds a
+// text that no command substitution runs, until the shell expands the value
+// again, as it does for PS4 when it traces a command, BASH_ENV when a shell
+// starts, or a subscript it evaluates. The value is read as the body of a
+// here-document, which expands $(...) and backquotes and leaves quotes alone,
+// and each command in it is a probe. A probe only refuses or holds a command
+// a forbid or ask entry could be, so a value that is plain data costs
+// nothing. Only the commands in the body are walked, not the cat that
+// carries it, and they do not count as commands the line runs: a line of
+// only assignments is still decided as itself, and a prefix assignment does
+// not waive the command it stands before. A value that holds $( or a
+// backquote and cannot be read is an unknown command, held by the Unlisted
+// default.
 func (w *walker) reread(n syntax.Node, depth int) bool {
 	a, ok := n.(*syntax.Assign)
 	if !ok {
@@ -332,35 +332,114 @@ func (w *walker) reread(n syntax.Node, depth int) bool {
 			}
 		}
 	}
+	name := ""
+	if a.Name != nil {
+		name = a.Name.Value
+	}
 	for _, v := range values {
-		s := assignText(v)
-		if !strings.Contains(s, "$(") && !strings.Contains(s, "`") {
-			continue
-		}
-		if !w.spend(parseWork + len(s)) {
-			return false
-		}
-		f, err := parse("cat <<" + rereadEnd + "\n" + s + "\n" + rereadEnd + "\n")
-		if err != nil || strings.Contains(s, rereadEnd) || len(f.Stmts) != 1 || len(f.Stmts[0].Redirs) != 1 || f.Stmts[0].Redirs[0].Hdoc == nil {
-			if w.unparsed != nil {
-				w.unparsed()
-			}
-			if !w.emit(unknownCommand, false, false) {
-				return false
-			}
-			continue
-		}
-		if depth >= maxNesting {
-			return w.emit(unknownCommand, false, false)
-		}
-		count := w.count
-		ok := w.file(f.Stmts[0].Redirs[0].Hdoc, depth+1, true)
-		w.count = count
-		if !ok {
+		if !w.rereadValue(assignText(v), depth, name) {
 			return false
 		}
 	}
 	return true
+}
+
+// rereadValue reads one assigned value. A substitution written in the value
+// is reread as a here-document. A substitution the value can only form at
+// run time, from a variable beside "(" or from two variables in a row, is
+// completed when the "(" is written, and otherwise an unknown command when
+// the shell expands that name again.
+func (w *walker) rereadValue(s string, depth int, name string) bool {
+	s = unquoteUnknown(s)
+	if hasSubst(s) {
+		return w.rereadText(s, depth)
+	}
+	if !mayAssemble(s) {
+		return true
+	}
+	completed := completeSubst(s)
+	if hasSubst(completed) && !w.rereadText(completed, depth) {
+		return false
+	}
+	// Two variables in a row, or a "$" beside a variable, can still form a
+	// substitution whose command is not written: PS4="$D$X". The same shape
+	// is a plain concatenation for other names (x="$HOME$PATH"), so only a
+	// name the shell expands again is an unknown command.
+	if mayAssemble(completed) && (!hasSubst(completed) || stillOpen(completed)) {
+		if reexpanded(name) {
+			return w.emit(unknownCommand, false, false)
+		}
+	}
+	return true
+}
+
+// reexpanded names a variable the shell expands or runs as a command after
+// it is set: PS4 when it traces, BASH_ENV when a shell starts,
+// PROMPT_COMMAND before a prompt (bash 5.2.21, 2026-12-21).
+func reexpanded(name string) bool {
+	switch name {
+	case "PS0", "PS1", "PS2", "PS3", "PS4", "BASH_ENV", "ENV", "PROMPT_COMMAND":
+		return true
+	}
+	return false
+}
+
+func stillOpen(s string) bool {
+	u := unknownValue
+	return strings.Contains(s, u+u) || strings.Contains(s, "$"+u) ||
+		strings.Contains(s, u+"`") || strings.Contains(s, "`"+u)
+}
+
+func hasSubst(s string) bool {
+	return strings.Contains(s, "$(") || strings.Contains(s, "`")
+}
+
+// mayAssemble says whether run-time parts of s could form $( or a backquote
+// once the shell fills them in: a variable beside "(", a "$" beside a
+// variable, two variables in a row, or a variable beside a backquote.
+func mayAssemble(s string) bool {
+	u := unknownValue
+	return strings.Contains(s, u+"(") || strings.Contains(s, "$"+u) ||
+		strings.Contains(s, u+u) || strings.Contains(s, u+"`") ||
+		strings.Contains(s, "`"+u)
+}
+
+// completeSubst writes "$(" where a run-time part sits just before a "("
+// written in the value, as PS4="${D}(git push)" does when D is "$".
+func completeSubst(s string) string {
+	return strings.ReplaceAll(s, unknownValue+"(", "$(")
+}
+
+// unquoteUnknown drops quotes that wrap only a run-time part. Those quotes
+// are in the stored text, but they make the part an exact argument of the
+// reread command: PS4="\$(git '$C')" stores $(git '…'), and '…' would not
+// match push. Known literal arguments keep their quotes.
+func unquoteUnknown(s string) string {
+	s = strings.ReplaceAll(s, "'"+unknownValue+"'", unknownValue)
+	s = strings.ReplaceAll(s, `"`+unknownValue+`"`, unknownValue)
+	return s
+}
+
+// rereadText reads s as the body of a here-document and walks each command
+// in it as a probe.
+func (w *walker) rereadText(s string, depth int) bool {
+	if !w.spend(parseWork + len(s)) {
+		return false
+	}
+	f, err := parse("cat <<" + rereadEnd + "\n" + s + "\n" + rereadEnd + "\n")
+	if err != nil || strings.Contains(s, rereadEnd) || len(f.Stmts) != 1 || len(f.Stmts[0].Redirs) != 1 || f.Stmts[0].Redirs[0].Hdoc == nil {
+		if w.unparsed != nil {
+			w.unparsed()
+		}
+		return w.emit(unknownCommand, false, false)
+	}
+	if depth >= maxNesting {
+		return w.emit(unknownCommand, false, false)
+	}
+	count := w.count
+	ok := w.file(f.Stmts[0].Redirs[0].Hdoc, depth+1, true)
+	w.count = count
+	return ok
 }
 
 // unknownValue stands for a part of an assigned value known only at run time.
@@ -372,7 +451,8 @@ const unknownValue = "${AGENTBUS_UNKNOWN}"
 // not split into words or matched against files, so a [ or * stays what it is
 // (readWord would read a[$(git push)] as a glob and drop the substitution),
 // and a part known only at run time is unknownValue, not a name no command
-// has.
+// has. Quotes around that part stay in the text until unquoteUnknown, so a
+// known literal argument stays exact.
 func assignText(v *syntax.Word) string {
 	var b strings.Builder
 	for _, p := range v.Parts {

@@ -358,6 +358,13 @@ func TestForbiddenSeesACommandInAnAssignedValue(t *testing.T) {
 		{"declare x=a['$(git push)']", "git push"},
 		{"C=push; PS4='$(git '\"$C\"')'; set -x; true", "git push"},
 		{"export PS4='$(git '$C')'", "git push"},
+		{`D='$'; PS4="${D}(git push)"; set -x; true`, "git push"},
+		{`D='$'; X='(git push)'; PS4="$D$X"; set -x; true`, "git push"},
+		{`C=push; PS4="\$(git '$C')"; set -x; true`, "git push"},
+		{`C=push; PS4="\$(git \"$C\")"; set -x; true`, "git push"},
+		{"set -x; PS4=a['$(git push)'] true", "git push"},
+		{"set -x; PS4='$(git push)' true", "git push"},
+		{`C=push; set -x; PS4="\$(git '$C')" true`, "git push"},
 	} {
 		if d, rule := DecideCommand(r, c.line); d != Refuse || rule != c.rule {
 			t.Errorf("%s: %v %q, want refused by %s", c.line, d, rule, c.rule)
@@ -374,6 +381,15 @@ func TestForbiddenSeesACommandInAnAssignedValue(t *testing.T) {
 		"x=\"$(date)\"",
 		"declare -a xs=(a b)",
 		`msg='\$(git push)'`,
+		`x="$HOME/bin"`,
+		`PATH="$HOME:$PATH"`,
+		`x="$HOME$PATH"`,
+		`msg="$USER is here"`,
+		`x="$HOME"`,
+		`PATH="$PATH:/opt/bin" true`,
+		`x="$HOME/bin" true`,
+		`PS4="${D}(date)"`,
+		`x="$HOME(foo)"`,
 	} {
 		if d, rule := DecideCommand(r, line); d != Allow {
 			t.Errorf("%s: %v %q, want allowed", line, d, rule)
@@ -401,9 +417,44 @@ func TestAnAssignedValueIsOnlyProbed(t *testing.T) {
 		`x='$(echo' > target`,
 		`PS4='$(git push'`,
 		`export PS4='$(git push'`,
+		`D='$'; X='(git push)'; PS4="$D$X"`,
+		`bash -c 'PS4="\$(date)" true > target'`,
 	} {
 		if d, rule := DecideCommand(r, line); d != Ask {
 			t.Errorf("%s: %v %q, want held by the unlisted default", line, d, rule)
+		}
+	}
+}
+
+// A substitution a value builds from run-time parts, a run-time argument
+// inside quotes, and a prefix assignment the shell expands again, are each
+// refused under a forbid of git push. Plain assignments of run-time
+// variables stay allowed.
+func TestAssignedValueKeepsRunTimeUncertainty(t *testing.T) {
+	r := Rules{Allow: []string{"*"}, Forbid: []string{"git push"}, Unlisted: Ask}
+	for _, line := range []string{
+		`D='$'; PS4="${D}(git push)"; set -x; true`,
+		`D='$'; X='(git push)'; PS4="$D$X"; set -x; true`,
+		`export PS4="${D}(git push)"`,
+		`C=push; PS4="\$(git '$C')"; set -x; true`,
+		"set -x; PS4=a['$(git push)'] true",
+		`PATH="$PATH:/opt/bin" PS4='$(git push)' true`,
+	} {
+		if d, rule := DecideCommand(r, line); d != Refuse || rule != "git push" {
+			t.Errorf("%s: %v %q, want refused by git push", line, d, rule)
+		}
+	}
+	for _, line := range []string{
+		`export PATH="$PATH:/opt/bin"`,
+		`x="$HOME/bin"`,
+		`PATH="$HOME:$PATH"`,
+		`x="$HOME$PATH"`,
+		`x="$HOME/bin" true`,
+		`PS4='$(date)' true`,
+		`msg='cost is $5'`,
+	} {
+		if d, rule := DecideCommand(r, line); d != Allow {
+			t.Errorf("%s: %v %q, want allowed", line, d, rule)
 		}
 	}
 }
